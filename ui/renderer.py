@@ -210,6 +210,89 @@ class Renderer:
         for i, item in enumerate(p.inventory[:5]):
             label(f"  {i+1}. {item.name}", WHITE)
 
+        # Minimap at bottom of panel
+        self._draw_minimap(gs, PANEL_X + 8, MAP_HEIGHT_PX - 175,
+                           PANEL_WIDTH - 16, 165)
+
+    # ── Minimap ───────────────────────────────────────────────────────────────
+
+    def _draw_minimap(self, gs, mx, my, mw, mh):
+        """
+        Draw a minimap inside the rectangle (mx, my, mw, mh).
+        Each world tile maps to a small pixel block.
+        Only explored tiles are shown.
+        """
+        # Background + border
+        pygame.draw.rect(self.surface, (10, 8, 8), (mx, my, mw, mh))
+        pygame.draw.rect(self.surface, MID_GRAY,   (mx, my, mw, mh), 1)
+
+        # Label
+        label_surf = self.ui_font.render("Map", True, COL_MSG_YELLOW)
+        self.surface.blit(label_surf, (mx + 4, my + 3))
+        my    += label_surf.get_height() + 6
+        mh    -= label_surf.get_height() + 6
+
+        # How many pixels per tile — fit the full map into the minimap area
+        tile_px_w = mw / MAP_WIDTH
+        tile_px_h = mh / MAP_HEIGHT
+
+        explored = gs.explored_tiles
+        visible  = gs.visible_tiles
+        tiles    = gs.tiles
+
+        # Draw tiles
+        for (wx, wy) in explored:
+            tile = tiles[wy, wx]
+            in_fov = (wx, wy) in visible
+
+            if tile == TILE_WALL:
+                col = (70, 60, 50) if in_fov else (40, 35, 30)
+            elif tile == TILE_STAIRS_DOWN:
+                col = COL_STAIRS
+            else:
+                col = (130, 115, 90) if in_fov else (70, 62, 50)
+
+            rx = int(mx + wx * tile_px_w)
+            ry = int(my + wy * tile_px_h)
+            rw = max(1, int(tile_px_w))
+            rh = max(1, int(tile_px_h))
+            pygame.draw.rect(self.surface, col, (rx, ry, rw, rh))
+
+        # Draw living enemies as red dots
+        for enemy in gs.enemies:
+            if enemy.fighter.is_alive and (enemy.x, enemy.y) in visible:
+                ex = int(mx + enemy.x * tile_px_w)
+                ey = int(my + enemy.y * tile_px_h)
+                pygame.draw.rect(self.surface, (220, 60, 60),
+                                 (ex, ey, max(2, int(tile_px_w)),
+                                  max(2, int(tile_px_h))))
+
+        # Draw stairs marker (always visible once explored)
+        sx, sy = gs.stairs_pos
+        if (sx, sy) in explored:
+            rx = int(mx + sx * tile_px_w)
+            ry = int(my + sy * tile_px_h)
+            pygame.draw.rect(self.surface, COL_STAIRS,
+                             (rx, ry, max(2, int(tile_px_w)),
+                              max(2, int(tile_px_h))))
+
+        # Draw player as bright white dot (always on top)
+        px_screen = int(mx + gs.player.x * tile_px_w)
+        py_screen = int(my + gs.player.y * tile_px_h)
+        dot_size  = max(3, int(tile_px_w * 1.5))
+        pygame.draw.rect(self.surface, COL_PLAYER,
+                         (px_screen - dot_size // 2,
+                          py_screen - dot_size // 2,
+                          dot_size, dot_size))
+
+        # Draw viewport boundary so player knows what they're looking at
+        cam_x, cam_y = gs.camera
+        vx = int(mx + cam_x * tile_px_w)
+        vy = int(my + cam_y * tile_px_h)
+        vw = int(VIEWPORT_W * tile_px_w)
+        vh = int(VIEWPORT_H * tile_px_h)
+        pygame.draw.rect(self.surface, (180, 180, 180), (vx, vy, vw, vh), 1)
+
     # ── Message log ──────────────────────────────────────────────────────────
 
     def _draw_messages(self, gs):

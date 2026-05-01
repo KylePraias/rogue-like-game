@@ -1,8 +1,9 @@
 """
-GameState: the single source of truth for the entire game.
-Handles floor transitions, turn processing, and FOV updates.
+GameState — real-time update loop.
+Player moves freely in pixel space; FOV computed from tile position.
 """
 
+import math
 import random
 from core.constants import *
 from core.dungeon     import generate_dungeon
@@ -15,118 +16,165 @@ class GameState:
     def __init__(self):
         self.message_log = MessageLog()
         self.player      = Player(0, 0)
-        self.floor       = 1
+        self.orbs        = []       # all active projectiles
         self.game_over   = False
         self.victory     = False
-
         self._load_floor(1)
 
     # ── Floor loading ─────────────────────────────────────────────────────────
 
     def _load_floor(self, floor_number):
-        self.floor                = floor_number
-        self.player.floor         = floor_number
+        self.floor        = floor_number
+        self.player.floor = floor_number
         tiles, rooms, start, stairs = generate_dungeon(floor_number)
         self.tiles      = tiles
         self.rooms      = rooms
-        self.stairs_pos = stairs
-        self.player.x, self.player.y = start
+        self.stairs_pos = stairs          # tile coords
+        self.stairs_px  = (stairs[0] * TILE_SIZE + TILE_SIZE // 2,
+                           stairs[1] * TILE_SIZE + TILE_SIZE // 2)
+
+        self.player.x = float(start[0] * TILE_SIZE + TILE_SIZE // 2)
+        self.player.y = float(start[1] * TILE_SIZE + TILE_SIZE // 2)
 
         self.enemies, self.items = spawn_entities(rooms, floor_number)
+        self.orbs        = []
         self.explored_tiles = set()
         self._update_fov()
 
         if floor_number == 1:
             self.message_log.add(
-                "Welcome to the dungeon. Find the stairs (>) to descend.",
+                "WASD to move, mouse to aim, click to fire. Find > to descend.",
                 COL_MSG_YELLOW)
         else:
             self.message_log.add(
-                f"You descend to floor {floor_number}. It grows darker...",
+                f"Floor {floor_number}. The darkness deepens...",
                 COL_MSG_GRAY)
 
     # ── FOV ───────────────────────────────────────────────────────────────────
 
     def _update_fov(self):
         self.visible_tiles = compute_fov(
-            self.tiles, self.player.x, self.player.y, FOV_RADIUS)
+            self.tiles, self.player.tile_x, self.player.tile_y, FOV_RADIUS)
         self.explored_tiles |= self.visible_tiles
 
-    # ── Camera ────────────────────────────────────────────────────────────────
+    # ── Camera (pixel offset of viewport top-left) ────────────────────────────
 
     @property
     def camera(self):
-        """Top-left tile coordinate of the viewport."""
-        cx = self.player.x - VIEWPORT_W // 2
-        cy = self.player.y - VIEWPORT_H // 2
+        """Returns (cam_tile_x, cam_tile_y) — top-left visible tile."""
+        cx = self.player.tile_x - VIEWPORT_W // 2
+        cy = self.player.tile_y - VIEWPORT_H // 2
         cx = max(0, min(cx, MAP_WIDTH  - VIEWPORT_W))
         cy = max(0, min(cy, MAP_HEIGHT - VIEWPORT_H))
         return cx, cy
 
-    # ── Turn processing ───────────────────────────────────────────────────────
+    @property
+    def camera_px(self):
+        cx, cy = self.camera
+        return cx * TILE_SIZE, cy * TILE_SIZE
 
-    def handle_player_move(self, dx, dy):
-        """Try to move player; if blocked by enemy, attack it."""
+    # ── Main update ───────────────────────────────────────────────────────────
+
+    def update(self, keys, mouse_screen_pos, mouse_fired, dt):
         if self.game_over or self.victory:
             return
 
-        nx, ny = self.player.x + dx, self.player.y + dy
+        # Convert mouse screen pos to world pos
+        cam_px = self.camera_px
+        mouse_world = (mouse_screen_pos[0] + cam_px[0],
+                       mouse_screen_pos[1] + cam_px[1])
 
-        # Check for enemy at target tile
-        target = next((e for e in self.enemies
-                       if e.x == nx and e.y == ny and e.fighter.is_alive), None)
+        # ── Player update ─────────────────────────────────────────────────────
+        self.player.update(keys, mouse_world, self.tiles, dt)
 
-        if target:
-            dmg = self.player.attack_target(target, self.message_log)
-            if dmg > 0:
-                self.message_log.add(
-                    f"You hit the {target.name} for {dmg} damage!",
-                    COL_MSG_WHITE)
+        if mouse_fired:
+            orb = self.player.try_fire()
+            if orb:
+                self.orbs.append(orb)
+
+        # ── Enemy updates ─────────────────────────────────────────────────────
+        for enemy in self.enemies:
+            if enemy.fighter.is_alive:
+                new_orbs = enemy.update(self.player, self.tiles, dt)
+                self.orbs.extend(new_orbs)
+
+        # ── Orb updates ───────────────────────────────────────────────────────
+        for orb in self.orbs:
+            orb.update(self.tiles, dt)
+
+        # ── Orb-entity collision ──────────────────────────────────────────────
+        hit_radius_sq = (ORB_RADIUS + PLAYER_RADIUS) ** 2
+
+        for orb in self.orbs:
+            if not orb.alive:
+                continue
+
+            if orb.owner_is_player:
+                # Check against enemies
+                for enemy in self.enemies:
+                    if not enemy.fighter.is_alive:
+                        continue
+                    r_sq = (ORB_RADIUS + enemy.RADIUS) ** 2
+                    if (orb.x - enemy.x)**2 + (orb.y - enemy.y)**2 < r_sq:
+                        orb.alive = False
+                        actual = enemy.fighter.take_damage(orb.damage)
+                        if actual > 0:
+                            self.message_log.add(
+                                f"Hit {enemy.name} for {actual}!",
+                                COL_MSG_WHITE)
+                        if not enemy.fighter.is_alive:
+                            self.message_log.add(
+                                f"{enemy.name} slain! +{enemy.fighter.xp_reward} XP",
+                                COL_MSG_GREEN)
+                            self.player.gain_xp(enemy.fighter.xp_reward,
+                                                self.message_log)
+                            self.player.kills += 1
+                        break
             else:
-                self.message_log.add(
-                    f"You attack the {target.name} but miss!",
-                    COL_MSG_GRAY)
+                # Check against player
+                if (orb.x - self.player.x)**2 + (orb.y - self.player.y)**2 \
+                        < hit_radius_sq:
+                    orb.alive = False
+                    actual = self.player.take_hit(orb.damage)
+                    if actual > 0:
+                        self.message_log.add(
+                            f"You were hit for {actual} damage!",
+                            COL_MSG_RED)
+                    if not self.player.fighter.is_alive:
+                        self.game_over = True
+                        self.message_log.add("You have died...", COL_MSG_RED)
 
-            if not target.fighter.is_alive:
-                self.message_log.add(
-                    f"The {target.name} dies! (+{target.fighter.xp_reward} XP)",
-                    COL_MSG_GREEN)
-                self.player.gain_xp(target.fighter.xp_reward, self.message_log)
-                self.player.kills += 1
-        else:
-            moved = self.player.move(dx, dy, self.tiles, self.enemies)
-            if not moved:
-                return   # blocked by wall — no turn consumed
+        # ── Cull dead orbs ────────────────────────────────────────────────────
+        self.orbs = [o for o in self.orbs if o.alive]
 
-        # Check for stairs
-        if (self.player.x, self.player.y) == self.stairs_pos:
+        # ── Item pickup ───────────────────────────────────────────────────────
+        pick_r_sq = (PLAYER_RADIUS + 14) ** 2
+        for item in list(self.items):
+            if (item.x - self.player.x)**2 + (item.y - self.player.y)**2 \
+                    < pick_r_sq:
+                if len(self.player.inventory) < 5:
+                    self.player.inventory.append(item)
+                    self.items.remove(item)
+                    self.message_log.add(f"Picked up {item.name}.",
+                                         COL_MSG_YELLOW)
+
+        # ── Stairs ────────────────────────────────────────────────────────────
+        stair_r_sq = (TILE_SIZE // 2) ** 2
+        sx, sy = self.stairs_px
+        if (self.player.x - sx)**2 + (self.player.y - sy)**2 < stair_r_sq:
             if self.floor >= MAX_FLOOR:
                 self.victory = True
-                self.message_log.add("You escaped the dungeon! You win!",
-                                     COL_MSG_YELLOW)
-                return
+                self.message_log.add("You escaped! You win!", COL_MSG_YELLOW)
             else:
                 self._load_floor(self.floor + 1)
-                return
+            return
 
-        # Auto-pick up items
-        picked = [item for item in self.items
-                  if item.x == self.player.x and item.y == self.player.y]
-        for item in picked:
-            if len(self.player.inventory) < 5:
-                self.player.inventory.append(item)
-                self.items.remove(item)
-                self.message_log.add(f"You pick up the {item.name}.",
-                                     COL_MSG_YELLOW)
-            else:
-                self.message_log.add("Your inventory is full!", COL_MSG_GRAY)
-                break
-
+        # ── FOV update ────────────────────────────────────────────────────────
         self._update_fov()
-        self._enemy_turns()
+
+    # ── Item use ──────────────────────────────────────────────────────────────
 
     def use_item(self, index):
-        """Use inventory item at given index (0-based)."""
         if self.game_over or self.victory:
             return
         if index >= len(self.player.inventory):
@@ -135,18 +183,6 @@ class GameState:
         consumed = item.use(self.player, self.message_log)
         if consumed:
             self.player.inventory.pop(index)
-        self._enemy_turns()
-
-    def _enemy_turns(self):
-        all_entities = self.enemies + [self.player]
-        for enemy in list(self.enemies):
-            if enemy.fighter.is_alive:
-                enemy.take_turn(self.player, self.tiles, all_entities,
-                                self.visible_tiles, self.message_log)
-
-        if not self.player.fighter.is_alive:
-            self.game_over = True
-            self.message_log.add("You have died...", COL_MSG_RED)
 
     def restart(self):
         self.__init__()

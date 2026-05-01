@@ -1,19 +1,86 @@
 """
-Entity system.
+Entity system — real-time pixel-space movement, mouse-aim, orb projectiles.
 
-Entity          — base class (position, symbol, colour)
-  Fighter       — mixin for anything that can fight
-  Actor         — entity that takes turns (player, enemies)
-    Player
-    Enemy (Goblin, Orc, Troll, Skeleton)
-  Item
-    HealthPotion
-    Weapon
-    Armour
+Positions are floats in pixel space.
+Tile collision uses the underlying tile grid.
 """
 
+import math
 import random
 from core.constants import *
+
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+def _tile_at(tiles, px, py):
+    tx = int(px) // TILE_SIZE
+    ty = int(py) // TILE_SIZE
+    if 0 <= tx < MAP_WIDTH and 0 <= ty < MAP_HEIGHT:
+        return tiles[ty, tx]
+    return TILE_WALL
+
+
+def _is_wall(tiles, px, py):
+    return _tile_at(tiles, px, py) == TILE_WALL
+
+
+def _move_with_collision(tiles, px, py, vx, vy, radius, dt):
+    """Slide movement with wall collision. Returns new (px, py)."""
+    nx = px + vx * dt
+    ny = py + vy * dt
+
+    # Try full move
+    if not _is_wall(tiles, nx, ny):
+        return nx, ny
+
+    # Try horizontal only
+    if not _is_wall(tiles, nx, py):
+        return nx, py
+
+    # Try vertical only
+    if not _is_wall(tiles, px, ny):
+        return px, ny
+
+    return px, py
+
+
+# ─── Orb projectile ──────────────────────────────────────────────────────────
+
+class Orb:
+    def __init__(self, x, y, angle, damage, owner_is_player,
+                 colour, speed=ORB_SPEED):
+        self.x       = x
+        self.y       = y
+        self.vx      = math.cos(angle) * speed
+        self.vy      = math.sin(angle) * speed
+        self.damage  = damage
+        self.owner_is_player = owner_is_player
+        self.colour  = colour
+        self.alive   = True
+        self.lifetime = ORB_LIFETIME
+        # Trail for visual effect
+        self.trail   = []
+
+    def update(self, tiles, dt):
+        if not self.alive:
+            return
+        self.lifetime -= dt
+        if self.lifetime <= 0:
+            self.alive = False
+            return
+
+        self.trail.append((self.x, self.y))
+        if len(self.trail) > 8:
+            self.trail.pop(0)
+
+        nx = self.x + self.vx * dt
+        ny = self.y + self.vy * dt
+
+        if _is_wall(tiles, nx, ny):
+            self.alive = False
+            return
+
+        self.x, self.y = nx, ny
 
 
 # ─── Fighter mixin ────────────────────────────────────────────────────────────
@@ -21,7 +88,7 @@ from core.constants import *
 class Fighter:
     def __init__(self, hp, attack, defense, xp_reward=0):
         self.max_hp    = hp
-        self.hp        = hp
+        self.hp        = float(hp)
         self.attack    = attack
         self.defense   = defense
         self.xp_reward = xp_reward
@@ -41,46 +108,34 @@ class Fighter:
         return healed
 
 
-# ─── Base Entity ──────────────────────────────────────────────────────────────
+# ─── Items ────────────────────────────────────────────────────────────────────
 
-class Entity:
-    def __init__(self, x, y, char, colour, name, blocks=False):
-        self.x      = x
-        self.y      = y
+class Item:
+    def __init__(self, x, y, char, colour, name):
+        self.x      = float(x * TILE_SIZE + TILE_SIZE // 2)
+        self.y      = float(y * TILE_SIZE + TILE_SIZE // 2)
         self.char   = char
         self.colour = colour
         self.name   = name
-        self.blocks = blocks   # does this entity block movement?
-
-    @property
-    def pos(self):
-        return (self.x, self.y)
-
-
-# ─── Items ────────────────────────────────────────────────────────────────────
-
-class Item(Entity):
-    def __init__(self, x, y, char, colour, name):
-        super().__init__(x, y, char, colour, name, blocks=False)
 
     def use(self, user, game_log):
         raise NotImplementedError
 
 
 class HealthPotion(Item):
-    def __init__(self, x, y, heal_amount=10):
+    def __init__(self, x, y, heal_amount=25):
         super().__init__(x, y, '!', COL_POTION, 'Health Potion')
         self.heal_amount = heal_amount
 
     def use(self, user, game_log):
         healed = user.fighter.heal(self.heal_amount)
         if healed > 0:
-            game_log.add(f"You drink the potion and recover {healed} HP.",
+            game_log.add(f"You drink the potion and recover {int(healed)} HP.",
                          COL_MSG_GREEN)
         else:
             game_log.add("You drink the potion but are already at full HP.",
                          COL_MSG_GRAY)
-        return True   # consumed
+        return True
 
 
 class Weapon(Item):
@@ -107,182 +162,294 @@ class Armour(Item):
         return True
 
 
-# ─── Actor (anything that takes turns) ───────────────────────────────────────
-
-class Actor(Entity):
-    def __init__(self, x, y, char, colour, name, hp, attack, defense,
-                 xp_reward=0):
-        super().__init__(x, y, char, colour, name, blocks=True)
-        self.fighter   = Fighter(hp, attack, defense, xp_reward)
-        self.inventory = []
-
-    def move(self, dx, dy, tiles, entities):
-        nx, ny = self.x + dx, self.y + dy
-        # Check bounds and wall collision
-        if nx < 0 or nx >= MAP_WIDTH or ny < 0 or ny >= MAP_HEIGHT:
-            return False
-        from core.constants import TILE_WALL
-        if tiles[ny, nx] == TILE_WALL:
-            return False
-        # Check blocking entities (dead enemies no longer block)
-        for e in entities:
-            if e is not self and e.blocks and e.x == nx and e.y == ny:
-                # If it's a fighter that's dead, it doesn't block
-                if hasattr(e, 'fighter') and not e.fighter.is_alive:
-                    continue
-                return False
-        self.x, self.y = nx, ny
-        return True
-
-    def attack_target(self, target, game_log):
-        dmg = max(1, self.fighter.attack + random.randint(-2, 2))
-        actual = target.fighter.take_damage(dmg)
-        return actual
-
-
 # ─── Player ───────────────────────────────────────────────────────────────────
 
-class Player(Actor):
-    def __init__(self, x, y):
-        super().__init__(x, y, '@', COL_PLAYER, 'Player',
-                         hp=PLAYER_MAX_HP,
-                         attack=PLAYER_ATTACK,
-                         defense=PLAYER_DEFENSE)
-        self.xp          = 0
-        self.level       = 1
+class Player:
+    RADIUS = PLAYER_RADIUS
+
+    def __init__(self, tile_x, tile_y):
+        # Pixel-space position (centre of sprite)
+        self.x = float(tile_x * TILE_SIZE + TILE_SIZE // 2)
+        self.y = float(tile_y * TILE_SIZE + TILE_SIZE // 2)
+        self.angle   = 0.0          # radians, facing direction (mouse aim)
+        self.fighter = Fighter(PLAYER_MAX_HP, PLAYER_ATTACK, PLAYER_DEFENSE)
+        self.inventory  = []
+        self.xp         = 0
+        self.level      = 1
         self.xp_to_level = 50
-        self.floor       = 1
-        self.kills       = 0
+        self.floor      = 1
+        self.kills      = 0
+        self._fire_cooldown = 0.0
+        # Invincibility frames after being hit
+        self._iframes   = 0.0
+
+    @property
+    def tile_x(self):
+        return int(self.x) // TILE_SIZE
+
+    @property
+    def tile_y(self):
+        return int(self.y) // TILE_SIZE
+
+    def update(self, keys, mouse_world_pos, tiles, dt):
+        """Update movement and aim. Returns list of new Orb objects."""
+        # ── Aim ──────────────────────────────────────────────────────────────
+        dx = mouse_world_pos[0] - self.x
+        dy = mouse_world_pos[1] - self.y
+        self.angle = math.atan2(dy, dx)
+
+        # ── Movement ─────────────────────────────────────────────────────────
+        import pygame
+        vx, vy = 0.0, 0.0
+        if keys[pygame.K_w] or keys[pygame.K_UP]:    vy -= 1
+        if keys[pygame.K_s] or keys[pygame.K_DOWN]:  vy += 1
+        if keys[pygame.K_a] or keys[pygame.K_LEFT]:  vx -= 1
+        if keys[pygame.K_d] or keys[pygame.K_RIGHT]: vx += 1
+
+        length = math.hypot(vx, vy)
+        if length > 0:
+            vx /= length
+            vy /= length
+            self.x, self.y = _move_with_collision(
+                tiles, self.x, self.y,
+                vx * PLAYER_SPEED, vy * PLAYER_SPEED,
+                self.RADIUS, dt)
+
+        # ── Cooldowns ────────────────────────────────────────────────────────
+        self._fire_cooldown = max(0.0, self._fire_cooldown - dt)
+        self._iframes       = max(0.0, self._iframes - dt)
+
+        return []   # firing handled in game_state on mouse click
+
+    def try_fire(self):
+        """Returns an Orb if fire cooldown allows, else None."""
+        if self._fire_cooldown <= 0:
+            self._fire_cooldown = PLAYER_FIRE_RATE
+            ox = self.x + math.cos(self.angle) * (self.RADIUS + ORB_RADIUS + 2)
+            oy = self.y + math.sin(self.angle) * (self.RADIUS + ORB_RADIUS + 2)
+            return Orb(ox, oy, self.angle, self.fighter.attack,
+                       owner_is_player=True, colour=COL_ORB_PLAYER)
+        return None
+
+    def take_hit(self, damage):
+        if self._iframes > 0:
+            return 0
+        actual = self.fighter.take_damage(damage)
+        self._iframes = 0.4
+        return actual
 
     def gain_xp(self, amount, game_log):
         self.xp += amount
-        if self.xp >= self.xp_to_level:
+        while self.xp >= self.xp_to_level:
             self.xp -= self.xp_to_level
             self.level += 1
             self.xp_to_level = int(self.xp_to_level * 1.5)
-            self.fighter.max_hp += 5
-            self.fighter.hp = min(self.fighter.hp + 5, self.fighter.max_hp)
-            self.fighter.attack  += 1
+            self.fighter.max_hp += 10
+            self.fighter.hp = min(self.fighter.hp + 10, self.fighter.max_hp)
+            self.fighter.attack += 2
             game_log.add(f"Level up! You are now level {self.level}!",
                          COL_MSG_YELLOW)
 
 
-# ─── Enemies ──────────────────────────────────────────────────────────────────
+# ─── Enemy base ───────────────────────────────────────────────────────────────
 
-class Enemy(Actor):
-    """Base enemy with A* chase AI."""
+class Enemy:
+    RADIUS = ENEMY_RADIUS
 
     # AI states
-    STATE_IDLE    = 'idle'
-    STATE_CHASING = 'chasing'
+    IDLE    = 'idle'
+    PATROL  = 'patrol'
+    CHASE   = 'chase'
+    STRAFE  = 'strafe'
 
-    def __init__(self, x, y, char, colour, name, hp, attack, defense,
-                 xp_reward, sight_range=8):
-        super().__init__(x, y, char, colour, name, hp, attack, defense,
-                         xp_reward)
-        self.state       = self.STATE_IDLE
-        self.sight_range = sight_range
-        self._path       = []
+    def __init__(self, tile_x, tile_y, char, colour, name,
+                 hp, attack, defense, xp_reward,
+                 speed_mult=1.0, sight_px=None, fire_rate=None):
+        self.x     = float(tile_x * TILE_SIZE + TILE_SIZE // 2)
+        self.y     = float(tile_y * TILE_SIZE + TILE_SIZE // 2)
+        self.angle = 0.0
+        self.char  = char
+        self.colour = colour
+        self.name  = name
+        self.fighter = Fighter(hp, attack, defense, xp_reward)
+        self.speed   = ENEMY_SPEED_BASE * speed_mult
+        self.sight_px = sight_px or ENEMY_SIGHT_PX
+        self.fire_rate = fire_rate or ENEMY_FIRE_RATE
 
-    def take_turn(self, player, tiles, entities, visible_tiles, game_log):
+        self._state          = self.IDLE
+        self._fire_cooldown  = random.uniform(0, self.fire_rate)
+        self._state_timer    = 0.0
+        self._patrol_target  = None
+        self._stray_angle    = 0.0
+
+    @property
+    def tile_x(self): return int(self.x) // TILE_SIZE
+    @property
+    def tile_y(self): return int(self.y) // TILE_SIZE
+
+    def _dist_to_player(self, player):
+        return math.hypot(self.x - player.x, self.y - player.y)
+
+    def _has_los(self, player, tiles, steps=20):
+        """Simple line-of-sight check by stepping along the ray."""
+        dx = player.x - self.x
+        dy = player.y - self.y
+        dist = math.hypot(dx, dy)
+        if dist == 0:
+            return True
+        sx, sy = dx / dist, dy / dist
+        step = dist / steps
+        for i in range(1, steps):
+            cx = self.x + sx * step * i
+            cy = self.y + sy * step * i
+            if _is_wall(tiles, cx, cy):
+                return False
+        return True
+
+    def update(self, player, tiles, dt):
+        """Update AI and movement. Returns list of new Orb objects if firing."""
         if not self.fighter.is_alive:
-            return
+            return []
 
-        # Wake up if player is visible
-        if (self.x, self.y) in visible_tiles:
-            self.state = self.STATE_CHASING
+        dist  = self._dist_to_player(player)
+        has_los = dist < self.sight_px and self._has_los(player, tiles)
 
-        if self.state == self.STATE_IDLE:
-            # Wander randomly
-            if random.random() < 0.3:
-                dx, dy = random.choice([(-1,0),(1,0),(0,-1),(0,1)])
-                self.move(dx, dy, tiles, entities)
-            return
-
-        # Chasing: try to attack if adjacent, otherwise pathfind
-        dist = max(abs(self.x - player.x), abs(self.y - player.y))
-        if dist <= 1:
-            dmg = self.attack_target(player, game_log)
-            if dmg > 0:
-                game_log.add(
-                    f"The {self.name} hits you for {dmg} damage!",
-                    COL_MSG_RED)
-            else:
-                game_log.add(
-                    f"The {self.name} attacks but misses!",
-                    COL_MSG_GRAY)
+        # ── State transitions ─────────────────────────────────────────────────
+        self._state_timer -= dt
+        if has_los:
+            # Switch between chasing and strafing
+            if self._state != self.CHASE and self._state != self.STRAFE:
+                self._state = self.CHASE
+                self._state_timer = random.uniform(1.5, 3.0)
+            if self._state_timer <= 0:
+                if self._state == self.CHASE:
+                    self._state = self.STRAFE
+                    self._stray_angle = random.choice([-1, 1])
+                    self._state_timer = random.uniform(0.8, 1.6)
+                else:
+                    self._state = self.CHASE
+                    self._state_timer = random.uniform(1.5, 3.0)
         else:
-            # Recompute path every few turns or when path is empty
-            if not self._path or random.random() < 0.2:
-                from core.pathfinding import astar
-                occupied = {(e.x, e.y) for e in entities
-                            if e is not self and e.blocks
-                            and not (hasattr(e, 'fighter') and not e.fighter.is_alive)}
+            if self._state in (self.CHASE, self.STRAFE):
+                self._state = self.PATROL
+                self._state_timer = random.uniform(2.0, 4.0)
+            elif self._state == self.IDLE and self._state_timer <= 0:
+                self._state = self.PATROL
+                self._state_timer = random.uniform(2.0, 4.0)
+                self._patrol_target = None
 
-                def passable(x, y):
-                    from core.constants import TILE_WALL
-                    if tiles[y, x] == TILE_WALL:
-                        return False
-                    if (x, y) in occupied and (x, y) != (player.x, player.y):
-                        return False
-                    return True
+        # ── Movement ─────────────────────────────────────────────────────────
+        vx, vy = 0.0, 0.0
 
-                self._path = astar(tiles, (self.x, self.y),
-                                   (player.x, player.y), passable)
-                if self._path and self._path[0] == (self.x, self.y):
-                    self._path.pop(0)   # remove start node
+        if self._state == self.CHASE:
+            dx = player.x - self.x
+            dy = player.y - self.y
+            d  = math.hypot(dx, dy)
+            if d > 60:   # don't crowd player
+                vx, vy = dx / d, dy / d
+            self.angle = math.atan2(dy, dx)
 
-            if self._path:
-                nx, ny = self._path[0]
-                dx, dy = nx - self.x, ny - self.y
-                moved = self.move(dx, dy, tiles, entities)
-                if moved:
-                    self._path.pop(0)
+        elif self._state == self.STRAFE:
+            dx = player.x - self.x
+            dy = player.y - self.y
+            d  = math.hypot(dx, dy)
+            self.angle = math.atan2(dy, dx)
+            # Perpendicular movement
+            perp_x = -dy / d * self._stray_angle
+            perp_y =  dx / d * self._stray_angle
+            # Maintain distance
+            if d > 160:
+                vx = dx / d * 0.5 + perp_x * 0.5
+                vy = dy / d * 0.5 + perp_y * 0.5
+            elif d < 80:
+                vx = -dx / d * 0.5 + perp_x * 0.5
+                vy = -dy / d * 0.5 + perp_y * 0.5
+            else:
+                vx, vy = perp_x, perp_y
+
+        elif self._state == self.PATROL:
+            if self._patrol_target is None or \
+               math.hypot(self.x - self._patrol_target[0],
+                          self.y - self._patrol_target[1]) < 8:
+                # Pick a new random nearby floor tile
+                for _ in range(20):
+                    ang = random.uniform(0, math.pi * 2)
+                    dist_try = random.uniform(40, 120)
+                    tx = self.x + math.cos(ang) * dist_try
+                    ty = self.y + math.sin(ang) * dist_try
+                    if not _is_wall(tiles, tx, ty):
+                        self._patrol_target = (tx, ty)
+                        break
+
+            if self._patrol_target:
+                dx = self._patrol_target[0] - self.x
+                dy = self._patrol_target[1] - self.y
+                d  = math.hypot(dx, dy)
+                if d > 4:
+                    vx, vy = dx / d, dy / d
+                    self.angle = math.atan2(dy, dx)
+
+        # Apply movement
+        length = math.hypot(vx, vy)
+        if length > 0:
+            vx /= length
+            vy /= length
+            self.x, self.y = _move_with_collision(
+                tiles, self.x, self.y,
+                vx * self.speed, vy * self.speed,
+                self.RADIUS, dt)
+
+        # ── Firing ───────────────────────────────────────────────────────────
+        self._fire_cooldown -= dt
+        new_orbs = []
+        if has_los and self._fire_cooldown <= 0:
+            self._fire_cooldown = self.fire_rate + random.uniform(-0.2, 0.2)
+            # Aim slightly towards player with small inaccuracy
+            aim_angle = math.atan2(player.y - self.y, player.x - self.x)
+            aim_angle += random.uniform(-0.15, 0.15)
+            ox = self.x + math.cos(aim_angle) * (self.RADIUS + ORB_RADIUS + 2)
+            oy = self.y + math.sin(aim_angle) * (self.RADIUS + ORB_RADIUS + 2)
+            new_orbs.append(Orb(ox, oy, aim_angle, self.fighter.attack,
+                                owner_is_player=False, colour=COL_ORB_ENEMY))
+        return new_orbs
 
 
 class Goblin(Enemy):
-    def __init__(self, x, y):
-        super().__init__(x, y, 'g', COL_GOBLIN, 'Goblin',
-                         hp=8, attack=4, defense=0, xp_reward=10,
-                         sight_range=8)
+    def __init__(self, tx, ty):
+        super().__init__(tx, ty, 'g', COL_GOBLIN, 'Goblin',
+                         hp=30, attack=8, defense=0, xp_reward=10,
+                         speed_mult=1.2, sight_px=250, fire_rate=2.0)
 
 
 class Orc(Enemy):
-    def __init__(self, x, y):
-        super().__init__(x, y, 'o', COL_ORC, 'Orc',
-                         hp=16, attack=7, defense=1, xp_reward=20,
-                         sight_range=7)
+    def __init__(self, tx, ty):
+        super().__init__(tx, ty, 'o', COL_ORC, 'Orc',
+                         hp=60, attack=14, defense=2, xp_reward=20,
+                         speed_mult=0.9, sight_px=280, fire_rate=1.6)
 
 
 class Troll(Enemy):
-    def __init__(self, x, y):
-        super().__init__(x, y, 'T', COL_TROLL, 'Troll',
-                         hp=30, attack=10, defense=3, xp_reward=40,
-                         sight_range=6)
+    def __init__(self, tx, ty):
+        super().__init__(tx, ty, 'T', COL_TROLL, 'Troll',
+                         hp=120, attack=22, defense=4, xp_reward=40,
+                         speed_mult=0.6, sight_px=220, fire_rate=2.5)
 
 
 class Skeleton(Enemy):
-    def __init__(self, x, y):
-        super().__init__(x, y, 's', COL_SKELETON, 'Skeleton',
-                         hp=12, attack=6, defense=1, xp_reward=15,
-                         sight_range=10)
+    def __init__(self, tx, ty):
+        super().__init__(tx, ty, 's', COL_SKELETON, 'Skeleton',
+                         hp=40, attack=12, defense=1, xp_reward=15,
+                         speed_mult=1.0, sight_px=350, fire_rate=1.4)
 
 
-# ─── Spawning helpers ─────────────────────────────────────────────────────────
+# ─── Spawning ─────────────────────────────────────────────────────────────────
 
 def spawn_entities(rooms, floor_number):
-    """
-    Given a list of rooms and the current floor, return lists of
-    (enemies, items) to place in the dungeon.
-    """
     enemies = []
     items   = []
 
-    # Scale difficulty with floor
     max_enemies_per_room = min(2 + floor_number // 2, 5)
-    max_items_per_room   = 2
 
-    # Enemy pool with weights — goblins common early, harder enemies ramp up
     if floor_number == 1:
         enemy_pool = [Goblin, Goblin, Goblin, Skeleton]
     elif floor_number <= 3:
@@ -292,29 +459,28 @@ def spawn_entities(rooms, floor_number):
     else:
         enemy_pool = [Orc, Skeleton, Troll, Troll]
 
-    # Skip the first room (player spawn)
     for room in rooms[1:]:
-        num_enemies = random.randint(0, max_enemies_per_room)
-        for _ in range(num_enemies):
-            x = random.randint(room.x1 + 1, room.x2 - 2)
-            y = random.randint(room.y1 + 1, room.y2 - 2)
-            # Don't stack entities
-            if not any(e.x == x and e.y == y for e in enemies):
+        n_enemies = random.randint(0, max_enemies_per_room)
+        for _ in range(n_enemies):
+            tx = random.randint(room.x1 + 1, room.x2 - 2)
+            ty = random.randint(room.y1 + 1, room.y2 - 2)
+            if not any(int(e.x)//TILE_SIZE == tx and
+                       int(e.y)//TILE_SIZE == ty for e in enemies):
                 cls = random.choice(enemy_pool)
-                enemies.append(cls(x, y))
+                enemies.append(cls(tx, ty))
 
-        num_items = random.randint(0, max_items_per_room)
-        for _ in range(num_items):
-            x = random.randint(room.x1 + 1, room.x2 - 2)
-            y = random.randint(room.y1 + 1, room.y2 - 2)
+        n_items = random.randint(0, 2)
+        for _ in range(n_items):
+            tx = random.randint(room.x1 + 1, room.x2 - 2)
+            ty = random.randint(room.y1 + 1, room.y2 - 2)
             roll = random.random()
             if roll < 0.6:
-                items.append(HealthPotion(x, y))
+                items.append(HealthPotion(tx, ty))
             elif roll < 0.8:
                 bonus = random.randint(1, 2 + floor_number)
-                items.append(Weapon(x, y, f'+{bonus} Sword', bonus))
+                items.append(Weapon(tx, ty, f'+{bonus} Staff', bonus))
             else:
                 bonus = random.randint(1, 1 + floor_number)
-                items.append(Armour(x, y, f'+{bonus} Shield', bonus))
+                items.append(Armour(tx, ty, f'+{bonus} Robe', bonus))
 
     return enemies, items

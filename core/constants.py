@@ -18,7 +18,7 @@ VIEWPORT_H = 22
 # ─── Dungeon Generation ───────────────────────────────────────────────────────
 BSP_MIN_ROOM_SIZE   = 6
 BSP_MAX_ROOM_SIZE   = 14
-BSP_ITERATIONS      = 5       # how many times to split
+BSP_ITERATIONS      = 5
 MAX_ROOMS           = 30
 MIN_ROOM_SIZE       = 5
 MAX_ROOM_SIZE       = 12
@@ -26,11 +26,24 @@ MAX_ROOM_SIZE       = 12
 # ─── FOV ──────────────────────────────────────────────────────────────────────
 FOV_RADIUS = 10
 
+# ─── Physics (pixel space) ────────────────────────────────────────────────────
+PLAYER_RADIUS    = 10
+ENEMY_RADIUS     = 10
+PLAYER_SPEED     = 180      # pixels per second
+ENEMY_SPEED_BASE = 70
+
 # ─── Combat ───────────────────────────────────────────────────────────────────
-PLAYER_MAX_HP    = 30
-PLAYER_ATTACK    = 5
+PLAYER_MAX_HP    = 100
+PLAYER_ATTACK    = 18
 PLAYER_DEFENSE   = 2
-PLAYER_SPEED     = 1
+
+# ─── Projectiles ──────────────────────────────────────────────────────────────
+ORB_SPEED          = 380
+ORB_RADIUS         = 6
+ORB_LIFETIME       = 1.8
+PLAYER_FIRE_RATE   = 0.25
+ENEMY_FIRE_RATE    = 1.8
+ENEMY_SIGHT_PX     = 320
 
 # ─── Floors ───────────────────────────────────────────────────────────────────
 MAX_FLOOR = 10
@@ -73,8 +86,12 @@ COL_POTION    = (180, 80,  180)
 COL_SWORD     = (180, 200, 240)
 COL_SHIELD    = (200, 160, 80)
 
+# Orbs
+COL_ORB_PLAYER   = (120, 200, 255)
+COL_ORB_ENEMY    = (255, 100, 60)
+
 # ─── Tile type IDs ────────────────────────────────────────────────────────────
-TILE_VOID  = 0
-TILE_WALL  = 1
-TILE_FLOOR = 2
+TILE_VOID        = 0
+TILE_WALL        = 1
+TILE_FLOOR       = 2
 TILE_STAIRS_DOWN = 3

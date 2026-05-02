@@ -1,5 +1,6 @@
 """
 main.py — Real-time dungeon crawler entry point.
+Async main loop required for Pygbag (WebAssembly) compatibility.
 
 Controls
 --------
@@ -14,6 +15,7 @@ Controls
 
 import sys
 import os
+import asyncio
 import pygame
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +25,7 @@ from core.game_state import GameState
 from ui.renderer     import Renderer
 
 
-def main():
+async def main():
     pygame.init()
     screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
     pygame.display.set_caption(TITLE)
@@ -86,7 +88,7 @@ def main():
             renderer.render_victory()
 
         pygame.display.flip()
+        await asyncio.sleep(0)   # yields control to browser each frame
 
 
-if __name__ == '__main__':
-    main()
+asyncio.run(main())
